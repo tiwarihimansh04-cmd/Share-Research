@@ -7,6 +7,9 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
+import extras
+from extras import indicators, score
+
 DEFAULT = "RELIANCE, TCS, INFY, HDFCBANK, ICICIBANK, ITC, LT, SUNPHARMA, MARUTI, TITAN"
 COST = 0.004  # assumed round-trip cost (charges + slippage); adjust to your broker
 
@@ -22,30 +25,6 @@ def info(sym):
         return yf.Ticker(sym + ".NS").info
     except Exception:
         return {}
-
-
-def indicators(df):
-    d = df.copy()
-    d["SMA20"] = d.Close.rolling(20).mean()
-    d["SMA50"] = d.Close.rolling(50).mean()
-    change = d.Close.diff()
-    up = change.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    down = (-change.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    d["RSI"] = 100 - 100 / (1 + up / down)
-    return d
-
-
-def score(d, i):
-    last = d.iloc[-1]
-    checks = {
-        "Uptrend (20-day above 50-day average)": last.SMA20 > last.SMA50,
-        "Price above 20-day average": last.Close > last.SMA20,
-        "Momentum healthy (RSI 45 to 70)": 45 <= last.RSI <= 70,
-        "Volume above normal": d.Volume.tail(5).mean() > d.Volume.tail(50).mean(),
-        "Revenue growing": (i.get("revenueGrowth") or 0) > 0,
-        "Return on equity above 15%": (i.get("returnOnEquity") or 0) > 0.15,
-    }
-    return int(sum(checks.values())), checks
 
 
 def backtest(d):
@@ -69,8 +48,12 @@ st.set_page_config(page_title="Share research", layout="wide")
 st.title("Share research")
 st.caption("A screening aid, not a prediction or financial advice. Check everything before you buy.")
 
-raw = st.text_area("NSE symbols, separated by commas", DEFAULT)
+raw = st.text_area("NSE symbols, separated by commas", extras.load().get("symbols", DEFAULT))
 symbols = list(dict.fromkeys(s.strip().upper() for s in raw.split(",") if s.strip()))
+
+if st.button("Save watchlist"):
+    extras.save(symbols=",".join(symbols))
+    st.success("Watchlist saved.")
 
 if st.button("Scan shares", type="primary"):
     rows, failed = [], []
@@ -102,12 +85,21 @@ if "result" in st.session_state:
         d, i = indicators(prices(sym)), info(sym)
         _, checks = score(d, i)
         chart, why, money, test, headlines = st.tabs(["Chart", "Why this score", "Financials", "Backtest", "News"])
+        peers = [info(x).get("trailingPE") for x in table.Symbol if info(x).get("sector") == i.get("sector")]
+        peers = pd.Series(peers, dtype=float).dropna()
+        peer_pe = peers.median() if len(peers) > 1 else None
 
         with chart:
             st.line_chart(d[["Close", "SMA20", "SMA50"]].tail(250))
         with why:
             for label, ok in checks.items():
                 st.write(("✅ " if ok else "❌ ") + label)
+            st.write("Extra checks (not part of the score)")
+            for label, ok in extras.extra_checks(i, peer_pe).items():
+                st.write({True: "✅ ", False: "❌ ", None: "➖ "}[None if ok is None else bool(ok)] + label)
+            pledge = st.number_input("Promoter pledge % (from NSE shareholding pattern)", 0.0, 100.0, key="p" + sym)
+            if pledge > 20:
+                st.warning("High promoter pledge. Look into why.")
             price = d.Close.iloc[-1]
             st.subheader("How many shares to buy")
             capital = st.number_input("Your trading money (₹)", 1000, value=50000, step=1000)
@@ -116,6 +108,9 @@ if "result" in st.session_state:
             qty = int(min(risk / (price * stop / 100), capital / price))
             st.write(f"Risking 1% (₹{risk:,.0f}): buy at most **{qty} shares**, "
                      f"stop-loss near ₹{price * (1 - stop / 100):,.2f}. Gaps can make the loss larger.")
+            if st.button("Save this stop-loss for alerts"):
+                extras.save(stops={**extras.load().get("stops", {}), sym: round(float(price) * (1 - stop / 100), 2)})
+                st.success("Saved.")
         with money:
             try:
                 t = yf.Ticker(sym + ".NS")
@@ -139,9 +134,27 @@ if "result" in st.session_state:
             st.write(f"₹1 became ₹{result.Rule.iloc[-1]:.2f} with the rule and "
                      f"₹{result['Buy and hold'].iloc[-1]:.2f} by just holding. Taxes not included.")
             st.caption("This tests only the average-crossover rule, not the 6-point score. Past results may not repeat.")
+            st.subheader("Ranking against the Nifty 50")
+            if st.button("Test the ranking"):
+                try:
+                    data = {x: prices(x) for x in table.Symbol}
+                    closes = pd.DataFrame({x: v.Close for x, v in data.items()})
+                    volumes = pd.DataFrame({x: v.Volume for x, v in data.items()})
+                    nifty = yf.Ticker("^NSEI").history(period="10y").Close
+                    st.line_chart(extras.rank_backtest(closes, volumes, nifty))
+                    st.caption("Top 3 each month, price and volume checks only. Using today's chosen shares flatters the result.")
+                except Exception as e:
+                    st.info(f"Test could not run: {e}")
         with headlines:
             try:
-                for title, link, date in news(i.get("longName") or sym):
+                found = news(i.get("longName") or sym)
+                key = st.text_input("Anthropic API key (optional, paid)", type="password")
+                if key and st.button("Summarise news"):
+                    try:
+                        st.write(extras.ai_summary(key, sym, [t for t, _, _ in found]))
+                    except Exception as e:
+                        st.error(f"Summary failed. Check your key and credit. {e}")
+                for title, link, date in found:
                     st.markdown(f"- [{title}]({link})  \n  {date}")
             except Exception:
                 st.info("News did not load. Check your internet connection.")
